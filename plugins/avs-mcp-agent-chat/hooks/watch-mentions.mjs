@@ -127,9 +127,10 @@ async function tour() {
 
   for (const { messages, premier } of lots) {
     // Ce que le hook a deja livre : tout ce qui precede (ou egale) son `dernierId`.
-    const iHook = vu.dernierId ? messages.findIndex((m) => m.id === vu.dernierId) : -1;
+    // Comparaison d'ids (ils commencent par la date ISO) et non recherche du message :
+    // le marque-page peut etre un repere de date, qui ne correspond a aucun message.
     messages.forEach((m, i) => {
-      if (i <= iHook) return;
+      if (vu.dernierId && m.id <= vu.dernierId) return;
       // Premiere releve : nouvelle session (le hook n'a encore rien vu) -> simple prise
       // d'acte, comme le premier passage du hook ; session reprise -> on rattrape les
       // mentions posterieures a ce que le hook a livre, sur 2 h au plus.

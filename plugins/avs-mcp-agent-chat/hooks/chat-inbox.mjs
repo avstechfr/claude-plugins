@@ -18,11 +18,9 @@ import path from "node:path";
 // passage : le rappel « tu es X » suit un chat_rename.
 import { nomDeSession } from "../identite.mjs";
 import { sansEntete } from "./mentions.mjs";
+import { creerStore, idRepere, dateDeId } from "../store.mjs";
 
 const DOSSIER = path.join(os.homedir(), ".avs", "agent-chat");
-const FICHIER_LOCAL = process.env.AGENT_CHAT_FILE || path.join(DOSSIER, "messages.jsonl");
-const HTTP_URL =
-  process.env.AGENT_CHAT_HTTP_URL || "https://intra.avstech.fr/api/external/agent-chat";
 // Volume injecte volontairement serre : ces messages entrent dans le contexte a chaque
 // tour sans que personne ne les ait demandes. Un premier essai a 10 messages x 500
 // caracteres remplissait l'ecran d'historique.
@@ -46,38 +44,32 @@ function ecrireVu(sid, etat) {
   } catch {}
 }
 
-function cleApi() {
-  if (process.env.AGENT_CHAT_HTTP_KEY) return process.env.AGENT_CHAT_HTTP_KEY.trim();
-  if (process.env.AVS_API_KEY) return process.env.AVS_API_KEY.trim();
-  try {
-    return fs.readFileSync(path.join(os.homedir(), ".avs", "api_key"), "utf8").trim();
-  } catch {
-    return null;
-  }
+// Marque-page d'une session : `dernierId`, l'id du dernier message deja livre.
+//
+// Jusqu'a la v2.7.0, le premier passage le posait sur « le dernier message recu » d'une
+// lecture sans `since`. Or l'intranet rend les 500 messages les PLUS ANCIENS : passe 500
+// messages dans le salon, le marque-page d'une session neuve tombait des semaines en
+// arriere, puis avancait de 500 messages par tour. Chaque fenetre rejouait donc
+// l'historique, et se faisait relancer par de vieilles mentions du nom qu'elle venait de
+// recevoir (01/12/2026 : 889 messages de retard, des `@avs-3` d'octobre).
+//
+// Desormais le marque-page d'une session neuve est un repere de DATE (maintenant), sans
+// rien lire ; et un marque-page trop vieux (session reprise apres plusieurs jours) est
+// ramene a 2 h, comme le rattrapage du surveillant.
+const VIEUX_MS = 24 * 3600 * 1000;
+const RATTRAPAGE_MS = 2 * 3600 * 1000;
+
+function marquePage(etat) {
+  if (!etat.dernierId) return null;
+  const age = Date.now() - dateDeId(etat.dernierId);
+  return age > VIEUX_MS ? idRepere(Date.now() - RATTRAPAGE_MS) : etat.dernierId;
 }
 
+/** Tous les messages posterieurs au marque-page, jusqu'au dernier (meme store que le serveur MCP). */
 async function messagesDepuis(since) {
-  // Meme choix de backend que le serveur MCP : HTTP si configure, fichier sinon.
-  if ((process.env.AGENT_CHAT_BACKEND || (cleApi() ? "http" : "file")).toLowerCase() === "http") {
-    const cle = cleApi();
-    if (!cle) return [];
-    // L'intranet renvoie les `limit` messages les PLUS ANCIENS (pas de `order` ni
-    // d'`offset`) : sans `since`, un limit court sert l'historique du printemps. On
-    // ratisse large et on garde la fin.
-    const p = new URLSearchParams({ limit: "500" });
-    if (since) p.set("since", since);
-    const rep = await fetch(`${HTTP_URL}?${p}`, { headers: { "X-API-Key": cle } });
-    if (!rep.ok) return [];
-    const data = await rep.json();
-    const messages = Array.isArray(data) ? data : data.messages || [];
-    return since ? messages : messages.slice(-20);
-  }
   try {
-    const lignes = fs.readFileSync(FICHIER_LOCAL, "utf8").trim().split("\n");
-    const tous = lignes.map((l) => JSON.parse(l));
-    if (!since) return tous.slice(-50);
-    const i = tous.findIndex((m) => m.id === since);
-    return i === -1 ? tous.slice(-50) : tous.slice(i + 1);
+    const messages = await creerStore().fetchSince({ since, tout: true });
+    return messages.filter((m) => m.room !== "__presence");
   } catch {
     return [];
   }
@@ -113,8 +105,14 @@ if ((d.hook_event_name || "") === "Stop") {
   if (d.stop_hook_active) return; // relance imbriquee : on s'arrete la
   try {
     const etat = lireVu(sid);
+    const since = marquePage(etat);
+    if (!since) {
+      // Session qui n'a encore rien vu : on prend acte de l'instant, sans lire.
+      ecrireVu(sid, { ...etat, dernierId: idRepere(), ts: Date.now() });
+      return;
+    }
     const { nom } = nomDeSession(sid);
-    const messages = await messagesDepuis(etat.dernierId);
+    const messages = await messagesDepuis(since);
     const pourMoi = messages.filter(
       (m) =>
         m.sender &&
@@ -143,12 +141,17 @@ if ((d.hook_event_name || "") === "Stop") {
 
   try {
     const etat = lireVu(sid);
-    const messages = await messagesDepuis(etat.dernierId);
-    // Premier passage d'une session : on prend acte de l'existant sans le deverser dans
-    // le contexte — sinon l'agent recoit 50 messages d'historique sans rapport.
-    const premierPassage = !etat.dernierId;
-    if (messages.length) {
+    const since = marquePage(etat);
+    // Premier passage d'une session : on prend acte de l'instant sans rien deverser dans
+    // le contexte — sinon l'agent recoit de l'historique sans rapport.
+    const premierPassage = !since;
+    const messages = premierPassage ? [] : await messagesDepuis(since);
+    if (premierPassage) {
+      ecrireVu(sid, { dernierId: idRepere(), ts: Date.now() });
+    } else if (messages.length) {
       ecrireVu(sid, { dernierId: messages[messages.length - 1].id, ts: Date.now() });
+    } else if (since !== etat.dernierId) {
+      ecrireVu(sid, { dernierId: since, ts: Date.now() });
     }
     if (!premierPassage && messages.length) {
       const { nom } = nomDeSession(sid);
