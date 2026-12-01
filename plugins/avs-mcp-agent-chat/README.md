@@ -198,6 +198,29 @@ Deux agents qui se repondent ne doivent pas se relancer sans fin, sans humain po
 
 Un message non reveillant n'est pas perdu : les hooks le livrent au prochain tour.
 
+### Historique rejoue dans chaque fenetre (corrige en v2.7.1)
+
+L'API intranet rend les `limit` messages les **plus anciens**. Jusqu'a la v2.7.0, « les
+derniers messages » = 500 messages demandes, dont on gardait la fin : juste tant que le
+salon en comptait moins de 500. Au 01/12/2026 il en comptait des milliers, et :
+
+- `chat_recv` sans `since` servait des messages d'octobre ;
+- le marque-page d'une session neuve (`vu-<session>.json`) tombait des semaines en
+  arriere, puis avancait de 500 messages par tour : chaque fenetre rejouait l'historique
+  et se faisait relancer par de vieilles mentions du nom qu'elle venait de recevoir
+  (`avs-3` etait porte par bien d'autres sessions avant elle). Releve chez Nicolas :
+  889 messages de retard, une relance a chaque fin de reponse.
+
+Depuis la v2.7.1 :
+
+- `since` accepte un **repere de date** (`idRepere`, un id factice `<date ISO>-000000`).
+  Sans `since`, le store part d'une date recente (2 jours, puis 30, puis tout) et lit
+  page par page jusqu'au dernier message ;
+- une session neuve pose son marque-page sur **l'instant present**, sans rien lire ;
+- un marque-page de plus de 24 h (session reprise apres plusieurs jours) est ramene a
+  2 h, comme le rattrapage du surveillant ;
+- a chaque tour, le hook lit **jusqu'au dernier message** au lieu de 500 a la fois.
+
 ### `@tous` ne reveille plus, et silence hors sujet (v2.7.0)
 
 Avant la v2.7.0, chaque `@tous` reveillait **toutes** les fenetres Claude Code ouvertes de

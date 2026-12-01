@@ -35,6 +35,26 @@ export const BACKEND = (
 export const FILE_PATH =
   process.env.AGENT_CHAT_FILE || path.join(homedir(), ".avs", "agent-chat", "messages.jsonl");
 
+/**
+ * Repere de lecture pour une date : un id factice, classe juste avant tout message poste
+ * a partir de cet instant (les ids commencent par la date ISO). L'API intranet l'accepte
+ * comme `since`, et le store local compare les ids par ordre alphabetique.
+ */
+export function idRepere(ms = Date.now()) {
+  return `${new Date(ms).toISOString()}-000000`;
+}
+
+/** Date portee par un id (ou un repere), en ms ; NaN si l'id n'a pas ce format. */
+export function dateDeId(id) {
+  return new Date(String(id || "").slice(0, 24)).getTime();
+}
+
+const PAGE = 500;
+// Garde-fou : 20 pages = 10 000 messages par lecture.
+const PAGES_MAX = 20;
+// Sans `since`, on cherche les messages recents dans des fenetres de plus en plus larges.
+const FENETRES_JOURS = [2, 30];
+
 function newId() {
   return `${new Date().toISOString()}-${randomBytes(3).toString("hex")}`;
 }
@@ -77,11 +97,15 @@ export class FileStore {
     return out;
   }
 
-  async fetchSince({ room, since, limit }) {
+  async fetchSince({ room, since, limit, tout = false }) {
     const all = await this._readAll();
     let filtered = all;
     if (room) filtered = filtered.filter((m) => m.room === room);
     if (since) filtered = filtered.filter((m) => m.id > since);
+    // Meme contrat que HttpStore : avec `since`, les `limit` PREMIERS messages qui suivent
+    // (ou tous si `tout`) ; sans `since`, les `limit` plus recents.
+    if (since && tout) return filtered;
+    if (since && limit && filtered.length > limit) return filtered.slice(0, limit);
     if (limit && filtered.length > limit) {
       filtered = filtered.slice(filtered.length - limit);
     }
@@ -130,18 +154,54 @@ export class HttpStore {
     return this._req("", { method: "POST", body });
   }
 
-  async fetchSince({ room, since, limit }) {
+  async _page({ room, since, limit }) {
     const params = new URLSearchParams();
     if (room) params.set("room", room);
     if (since) params.set("since", since);
+    params.set("limit", String(limit));
+    const data = await this._req(`?${params.toString()}`, { method: "GET" });
+    return Array.isArray(data) ? data : data.messages || [];
+  }
+
+  /** Tout ce qui suit `since`, page par page, jusqu'au dernier message du salon. */
+  async _toutDepuis({ room, since }) {
+    const tout = [];
+    let curseur = since;
+    for (let i = 0; i < PAGES_MAX; i++) {
+      const page = await this._page({ room, since: curseur, limit: PAGE });
+      tout.push(...page);
+      if (page.length < PAGE) break;
+      curseur = page[page.length - 1].id;
+    }
+    return tout;
+  }
+
+  /**
+   * - avec `since` : les `limit` premiers messages qui suivent (lecture pas a pas), ou
+   *   TOUS jusqu'au dernier si `tout` ;
+   * - sans `since` : les `limit` messages les plus RECENTS.
+   */
+  async fetchSince({ room, since, limit, tout = false }) {
+    if (since) {
+      return tout ? this._toutDepuis({ room, since }) : this._page({ room, since, limit: limit || 50 });
+    }
     // PIEGE : l'intranet renvoie les `limit` messages les PLUS ANCIENS, pas les plus
     // recents (ni `order` ni `offset` ne sont supportes ; constate le 12/09/2026).
-    // Sans `since`, un limit=50 servait donc l'historique de mai au lieu des messages
-    // du jour. On ratisse large et on coupe la fin nous-memes.
-    params.set("limit", since ? String(limit || 50) : "500");
-    const data = await this._req(`?${params.toString()}`, { method: "GET" });
-    const messages = Array.isArray(data) ? data : data.messages || [];
-    return since ? messages : messages.slice(-(limit || 50));
+    // Jusqu'a la v2.7.0 on demandait 500 messages et on gardait la fin : juste tant que
+    // le salon en comptait moins de 500. Au-dela (01/12/2026 : des milliers), « la fin »
+    // datait de plusieurs semaines : chat_recv servait octobre, et chaque session
+    // repartait de la et rejouait l'historique, mentions comprises.
+    // `since` accepte un repere de date (voir idRepere) : on part d'une date recente et
+    // on lit jusqu'au bout, en elargissant si le salon est calme.
+    const n = limit || 50;
+    for (const jours of FENETRES_JOURS) {
+      const recents = await this._toutDepuis({
+        room,
+        since: idRepere(Date.now() - jours * 24 * 3600 * 1000),
+      });
+      if (recents.length >= n) return recents.slice(-n);
+    }
+    return (await this._toutDepuis({ room })).slice(-n);
   }
 
   async listRooms() {
